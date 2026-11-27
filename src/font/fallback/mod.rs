@@ -276,14 +276,51 @@ impl<'a> FontFallbackIter<'a> {
             .is_some_and(|face| face.families.iter().any(|(name, _)| name == family_name))
     }
 
+    fn best_match_key_for_family(&self, family_name: &str) -> Option<&FontMatchKey> {
+        // Prefer the requested family over exact weight matching (see pop-os/cosmic-text#241).
+        // `font_match_keys` is sorted by `font_weight_diff` (then stretch/style diffs), so:
+        // 1. Prefer an exact static weight match or a variable font covering `ideal_weight`.
+        // 2. Otherwise fall back to the closest available face in the same family.
+        let mut family_keys = self
+            .font_match_keys
+            .iter()
+            .filter(|m_key| self.face_contains_family(m_key.id, family_name))
+            .peekable();
+
+        let closest = family_keys.peek().copied();
+        family_keys
+            .find(|m_key| m_key.font_weight_diff == 0 || m_key.variable_weight_match)
+            .or(closest)
+    }
+
+    fn font_for_family(&mut self, family_name: &str) -> Option<Arc<Font>> {
+        // First pass: exact static weight or variable font covering `ideal_weight`.
+        for m_key in self.font_match_keys {
+            if (m_key.font_weight_diff == 0 || m_key.variable_weight_match)
+                && self.face_contains_family(m_key.id, family_name)
+            {
+                if let Some(font) = self.font_system.get_font(m_key.id, self.ideal_weight) {
+                    return Some(font);
+                }
+            }
+        }
+        // Second pass: closest available weight in the same family (`font_match_keys` is
+        // sorted by `font_weight_diff`, `font_stretch_diff`, `font_style_diff`).
+        for m_key in self.font_match_keys {
+            if self.face_contains_family(m_key.id, family_name) {
+                if let Some(font) = self.font_system.get_font(m_key.id, self.ideal_weight) {
+                    return Some(font);
+                }
+            }
+        }
+        None
+    }
+
     fn default_font_match_key(&self) -> Option<&FontMatchKey> {
         let default_family = self.default_families[self.default_i - 1];
         let default_family_name = self.font_system.db().family_name(default_family);
 
-        self.font_match_keys
-            .iter()
-            .filter(|m_key| m_key.font_weight_diff == 0 || m_key.variable_weight_match)
-            .find(|m_key| self.face_contains_family(m_key.id, default_family_name))
+        self.best_match_key_for_family(default_family_name)
     }
 
     fn next_item(&mut self, fallbacks: &Fallbacks) -> Option<<Self as Iterator>::Item> {
@@ -431,12 +468,8 @@ impl<'a> FontFallbackIter<'a> {
             while self.script_i.1 < script_families.len() {
                 let script_family = script_families[self.script_i.1];
                 self.script_i.1 += 1;
-                for m_key in font_match_keys_iter(false) {
-                    if self.face_contains_family(m_key.id, script_family) {
-                        if let Some(font) = self.font_system.get_font(m_key.id, self.ideal_weight) {
-                            return Some(font);
-                        }
-                    }
+                if let Some(font) = self.font_for_family(script_family) {
+                    return Some(font);
                 }
                 log::debug!(
                     "failed to find family '{}' for script {:?} and locale '{}'",
@@ -454,12 +487,8 @@ impl<'a> FontFallbackIter<'a> {
         while self.common_i < common_families.len() {
             let common_family = common_families[self.common_i];
             self.common_i += 1;
-            for m_key in font_match_keys_iter(false) {
-                if self.face_contains_family(m_key.id, common_family) {
-                    if let Some(font) = self.font_system.get_font(m_key.id, self.ideal_weight) {
-                        return Some(font);
-                    }
-                }
+            if let Some(font) = self.font_for_family(common_family) {
+                return Some(font);
             }
             log::debug!("failed to find family '{common_family}'");
         }
