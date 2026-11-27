@@ -127,3 +127,87 @@ fn common_fallback_beats_exact_weight_in_other_family() {
         assert_eq!(family, "Noto Sans");
     }
 }
+
+/// Requesting SemiBold (600) on a family with Medium (500) and Bold (700) must pick Bold (700)
+/// per CSS Fonts Level 4 §5.2 rather than dropping down to Medium (500).
+#[test]
+fn semibold_prefers_heavier_weight_on_tie() {
+    let repo_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let bytes = std::sync::Arc::new(
+        std::fs::read(PathBuf::from(repo_dir).join("fonts").join("Inter-Regular.ttf")).unwrap(),
+    );
+
+    let mut db = fontdb::Database::new();
+    for (weight, ps_name) in [(Weight::MEDIUM, "TestSans-Medium"), (Weight::BOLD, "TestSans-Bold")] {
+        db.push_face_info(fontdb::FaceInfo {
+            id: fontdb::ID::dummy(),
+            source: fontdb::Source::Binary(bytes.clone()),
+            index: 0,
+            families: vec![("Test Sans".to_string(), fontdb::Language::English_UnitedStates)],
+            post_script_name: ps_name.to_string(),
+            style: fontdb::Style::Normal,
+            weight,
+            stretch: fontdb::Stretch::Normal,
+            monospaced: false,
+        });
+    }
+
+    let mut font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+    let attrs = Attrs::new()
+        .family(Family::Name("Test Sans"))
+        .weight(Weight::SEMIBOLD);
+
+    let metrics = Metrics::new(16.0, 20.0);
+    let mut buffer = Buffer::new(&mut font_system, metrics);
+    let glyph_font_ids: Vec<fontdb::ID> = {
+        let mut buffer = buffer.borrow_with(&mut font_system);
+        buffer.set_size(Some(300.0), Some(100.0));
+        buffer.set_text("Hello", &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(true);
+        buffer
+            .layout_runs()
+            .flat_map(|run| run.glyphs.iter().map(|g| g.font_id))
+            .collect()
+    };
+    assert!(!glyph_font_ids.is_empty());
+    for id in glyph_font_ids {
+        assert_eq!(font_system.db().face(id).unwrap().weight, Weight::BOLD);
+    }
+}
+
+/// Common-script characters (e.g. CJK punctuation) that are not covered by Latin common fallbacks
+/// must fall back to the `Script::Han` family before scanning arbitrary exact-weight fonts.
+#[test]
+fn han_fallback_is_tried_for_common_script_before_arbitrary_fonts() {
+    struct HanFallback;
+    impl Fallback for HanFallback {
+        fn common_fallback(&self) -> &[&'static str] {
+            &[]
+        }
+        fn forbidden_fallback(&self) -> &[&'static str] {
+            &[]
+        }
+        fn script_fallback(&self, script: Script, _locale: &str) -> &[&'static str] {
+            if script == Script::Han {
+                &["Noto Sans"]
+            } else {
+                &[]
+            }
+        }
+    }
+
+    let mut db = fontdb::Database::new();
+    load_test_font(&mut db, "NotoSans-Regular.ttf"); // Han fallback, static 400
+    load_test_font(&mut db, "FiraMono-Medium.ttf"); // unrelated exact-weight font, static 500
+
+    let mut font_system =
+        FontSystem::new_with_locale_and_db_and_fallback("en-US".to_string(), db, HanFallback);
+    let attrs = Attrs::new()
+        .family(Family::Name("MissingPrimary"))
+        .weight(Weight::MEDIUM);
+
+    // Punctuation has Script::Common, so `scripts` is empty; Han fallback must still beat Fira Mono.
+    for family in shaped_families(&mut font_system, "()!", &attrs) {
+        assert_eq!(family, "Noto Sans");
+    }
+}

@@ -103,6 +103,14 @@ impl Fallbacks {
         };
 
         lists.extend_from_slice(common_fallback);
+        // Append Han/CJK sans fallbacks after Latin/symbol/emoji fallbacks so Common-script CJK
+        // punctuation (「」, （）, ・, 〜, 。, 、) stays in the locale/fontconfig CJK sans family
+        // instead of falling through to arbitrary exact-weight fonts in the database.
+        for &han_family in fallbacks.script_fallback(Script::Han, locale) {
+            if !common_fallback.contains(&han_family) {
+                lists.push(han_family);
+            }
+        }
         let common_fallback_range = new_range(&lists);
 
         lists.extend_from_slice(forbidden_fallback);
@@ -276,41 +284,56 @@ impl<'a> FontFallbackIter<'a> {
             .is_some_and(|face| face.families.iter().any(|(name, _)| name == family_name))
     }
 
+    fn weight_match_rank(&self, m_key: &FontMatchKey) -> (u8, u16, u16, u8, u8, u16) {
+        let exact = m_key.font_weight_diff == 0 || m_key.variable_weight_match;
+        let ideal = self.ideal_weight.0;
+        let face = m_key.font_weight;
+        // Follow CSS Fonts Level 4 §5.2 directional tie-breaking when two static weights are
+        // equidistant from `ideal_weight` (e.g. SemiBold 600 with Medium 500 and Bold 700 ->
+        // prefer Bold 700, matching `fontdb::Database::query` and fontconfig).
+        let dir_penalty = if ideal > 500 || (400..450).contains(&ideal) {
+            u8::from(face < ideal)
+        } else {
+            u8::from(face > ideal)
+        };
+        (
+            u8::from(!exact),
+            if exact { 0 } else { m_key.font_weight_diff },
+            m_key.font_stretch_diff,
+            m_key.font_style_diff,
+            dir_penalty,
+            face,
+        )
+    }
+
     fn best_match_key_for_family(&self, family_name: &str) -> Option<&FontMatchKey> {
-        // Prefer the requested family over exact weight matching (see pop-os/cosmic-text#241).
-        // `font_match_keys` is sorted by `font_weight_diff` (then stretch/style diffs), so:
+        // Prefer the requested family over exact weight matching (see pop-os/cosmic-text#241):
         // 1. Prefer an exact static weight match or a variable font covering `ideal_weight`.
-        // 2. Otherwise fall back to the closest available face in the same family.
-        let mut family_keys = self
-            .font_match_keys
+        // 2. Otherwise fall back to the closest available face in the same family, using
+        //    CSS directional tie-breaking on equidistant weights.
+        self.font_match_keys
             .iter()
             .filter(|m_key| self.face_contains_family(m_key.id, family_name))
-            .peekable();
-
-        let closest = family_keys.peek().copied();
-        family_keys
-            .find(|m_key| m_key.font_weight_diff == 0 || m_key.variable_weight_match)
-            .or(closest)
+            .min_by_key(|m_key| self.weight_match_rank(m_key))
     }
 
     fn font_for_family(&mut self, family_name: &str) -> Option<Arc<Font>> {
-        // First pass: exact static weight or variable font covering `ideal_weight`.
-        for m_key in self.font_match_keys {
-            if (m_key.font_weight_diff == 0 || m_key.variable_weight_match)
-                && self.face_contains_family(m_key.id, family_name)
-            {
-                if let Some(font) = self.font_system.get_font(m_key.id, self.ideal_weight) {
-                    return Some(font);
-                }
+        if let Some(m_key) = self.best_match_key_for_family(family_name).copied() {
+            if let Some(font) = self.font_system.get_font(m_key.id, self.ideal_weight) {
+                return Some(font);
             }
         }
-        // Second pass: closest available weight in the same family (`font_match_keys` is
-        // sorted by `font_weight_diff`, `font_stretch_diff`, `font_style_diff`).
-        for m_key in self.font_match_keys {
-            if self.face_contains_family(m_key.id, family_name) {
-                if let Some(font) = self.font_system.get_font(m_key.id, self.ideal_weight) {
-                    return Some(font);
-                }
+        // Rare fallback if the top-ranked face failed to load: try remaining faces in rank order.
+        let mut candidates: Vec<FontMatchKey> = self
+            .font_match_keys
+            .iter()
+            .copied()
+            .filter(|m_key| self.face_contains_family(m_key.id, family_name))
+            .collect();
+        candidates.sort_by_key(|m_key| self.weight_match_rank(m_key));
+        for m_key in candidates.into_iter().skip(1) {
+            if let Some(font) = self.font_system.get_font(m_key.id, self.ideal_weight) {
+                return Some(font);
             }
         }
         None
